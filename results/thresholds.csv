@@ -1,0 +1,12 @@
+instrument,k-NN clip threshold,k-NN window threshold,MLP clip threshold,MLP window threshold
+cello,0.55,0.05,0.8,0.01
+clarinet,0.5,0.22,0.3,0.01
+flute,0.2,0.05,0.3,0.01
+acoustic guitar,0.6,0.25,0.55,0.01
+electric guitar,0.55,0.2,0.3,0.01
+organ,0.4,0.35,0.2,0.01
+piano,0.45,0.3,0.25,0.01
+saxophone,0.65,0.35,0.8,0.01
+trumpet,0.4,0.05,0.3,0.01
+violin,0.45,0.05,0.1,0.01
+voice,0.65,0.35,0.9,0.01

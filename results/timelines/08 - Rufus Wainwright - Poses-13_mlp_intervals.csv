@@ -1,0 +1,12 @@
+instrument,start,end
+acoustic guitar,0.0,1.2
+piano,0.0,19.68
+voice,0.0,19.68
+cello,1.2,3.6
+acoustic guitar,3.6,10.32
+cello,8.4,13.2
+acoustic guitar,11.76,13.2
+organ,13.68,15.12
+electric guitar,14.64,18.0
+cello,15.6,17.04
+saxophone,16.56,18.0
