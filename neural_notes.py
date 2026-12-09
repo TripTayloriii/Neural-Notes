@@ -1,74 +1,16 @@
 """
-Neural Notes
-============
-Identify which instruments are playing in an audio recording, then estimate
-when each one is active. Compares k-nearest neighbors (k-NN) and a multilayer
-perceptron (MLP) on identical data splits.
+Neural Notes: find which instruments are playing in a recording and when
+each one is active, comparing k-NN and an MLP on VGGish features (IRMAS).
 
-Data: the multi-label portion of IRMAS (its testing set: 5-20 s excerpts, each
-with a .txt listing the instruments present, from 11 categories).
-
-1. Train the instrument classifier
-   - VGGish turns audio into 128-d vectors, one per 0.96 s window, with a new
-     window every 0.48 s (about 1 s windows overlapping by about 0.5 s).
-   - Each window inherits its parent clip's labels as an 11-value 0/1 vector
-     (an approximation: an instrument may be briefly silent in some windows).
-   - Clips are split into train / validation / test with every excerpt of a
-     source recording on the same side. Both models use the same split.
-   - Hyperparameters and decision thresholds are chosen on validation only.
-   - Test results per clip (window scores averaged over the clip): macro
-     precision, macro recall, macro F1, plus a per-instrument report.
-
-2. Generate an instrument timeline (instrumentGuesser)
-   windows -> VGGish -> per-window probabilities -> median smoothing ->
-   threshold -> merge consecutive detections, bridge short gaps, drop very
-   short blips -> intervals such as "piano: 2.0-8.5 s".
-
-Usage
------
-    python neural_notes.py                     # weights per WEIGHTS_MODE, then test
-    python neural_notes.py --weights saved     # use saved weights, no training
+Usage:
+    python neural_notes.py                     # train (or reuse weights), then test
+    python neural_notes.py --weights saved     # only use saved weights
     python neural_notes.py --weights retrain   # always retrain
-    python neural_notes.py timeline song.wav   # timeline with the best model
-    python neural_notes.py timeline song.wav --model knn
-    python neural_notes.py explain "rufus wainwright - poses-14"
+    python neural_notes.py timeline song.wav   # instrument timeline for a file
+    python neural_notes.py explain "poses-14"  # why a clip got its prediction
 
-Weights modes
--------------
-    auto    : reuse saved weights if they were made with the current settings
-              and the same train/validation/test split; otherwise retrain
-    saved   : only use saved weights (stops with the reason if they don't fit)
-    retrain : always retrain and overwrite the saved weights
-
-How predictions are made more balanced
---------------------------------------
-    - Thresholds can be per instrument (common instruments need more
-      evidence, rare ones less) or shared, decided on held-out data so the
-      extra flexibility isn't rewarded unfairly. They are tuned on validation
-      plus out-of-fold training clips, an instrument only gets its own
-      threshold if it appears in enough different recordings.
-    - IRMAS's single-label set is added to training, because rare
-      instruments (cello, clarinet, flute, trumpet) appear in only a few songs
-      among the multi-label clips.
-    - The way window scores are combined into a clip score (mean / 75th
-      percentile / max) is chosen on validation.
-    - Optional oversampling of rare instruments is tried during tuning.
-    - The MLP is tried with and without early stopping, which can stop
-      multi-label training too early (under-confident, missed instruments).
-    - The test report shows predicted vs annotated counts per instrument, and
-      `explain` shows the scores behind one clip's prediction.
-
-Setup
------
-    pip install torch librosa soundfile resampy scikit-learn pandas joblib matplotlib
-
-The VGGish weights download automatically the first time (needs internet).
-torch and librosa are only imported when audio has to be processed, so once
-the feature CSVs exist, teammates can train without installing them.
-
-Tip: set DEBUG_LIMIT = 50 first to check extraction on a few files. Debug runs
-write to separate *_debug.csv files, so they never get mistaken for the full
-feature set.
+Setup: pip install torch librosa soundfile resampy scikit-learn pandas joblib matplotlib
+Tip: set DEBUG_LIMIT = 50 to test feature extraction on a few files first.
 """
 
 import os
@@ -98,28 +40,20 @@ from sklearn.metrics import (
 # CONFIGURATION
 # ==========================================
 
-# Folder with the IRMAS testing set (the multi-label clips), searched
-# recursively. Keep "Part1"/"Part2"/"Part3" in the folder names: the split
-# below reads each clip's part from its folder path.
+# IRMAS testing set (multi-label clips). Folder names must include
+# Part1/Part2/Part3, since that decides the split.
 MULTI_LABEL_PATH = "IRMAS-TestingData"
 
-# How to split clips into train / validation / test:
-#   "parts"   : TEST_PARTS = final test set; TRAIN_VAL_PARTS are split into
-#               train and validation by source recording
-#   "grouped" : one random split of all clips by source recording
+# "parts": Part3 is the test set; Parts 1-2 are split into train/val.
+# "grouped": one random split of all clips, keeping each song together.
 SPLIT_MODE = "parts"
 TRAIN_VAL_PARTS = ["Part1", "Part2"]
 TEST_PARTS = ["Part3"]
 VAL_FRACTION = 0.2        # share of train/val recordings used for validation
 TEST_FRACTION = 0.2       # only used when SPLIT_MODE = "grouped"
 
-# Also train on IRMAS's single-label training set (6,705 clips of 3 s, label
-# in the file name, e.g. '[cel][cla]0001__1.wav'). These clips only ever go
-# into the training split; validation and test stay multi-label.
-# On by default: in the multi-label clips, rare instruments (cello,
-# clarinet, flute, trumpet) come from only a few songs, so a model trained on
-# those alone learns the songs, not the instrument. The single-label set has
-# hundreds of clips per instrument from many different recordings.
+# Also train on IRMAS's single-label set (label in each file name). It adds
+# many songs with rare instruments; val and test stay multi-label.
 USE_SINGLE_LABEL_DATA = True
 SINGLE_LABEL_PATH = "IRMAS-TrainingData"
 
@@ -130,38 +64,31 @@ HOP_SECONDS = 0.48        # must divide 0.96 evenly: 0.96, 0.48, 0.32, 0.24
 FEATURE_COUNT = 128
 FEATURE_COLUMNS = [f"feature_{i+1}" for i in range(FEATURE_COUNT)]
 
-# Timeline settings (shared by validation, test and instrumentGuesser)
+# Timeline settings
 SMOOTH_WINDOWS = 5           # median filter length (5 x 0.48 s = about 2.4 s)
 MAX_GAP_SECONDS = 1.0        # bridge gaps up to this long
 MIN_DURATION_SECONDS = 1.0   # drop detections shorter than this
 DEMO_CLIPS = 3               # test clips to draw timelines for after training
 
-# Saved weights: "auto", "saved" or "retrain" (see the top of this file).
-# The --weights command-line option overrides this.
+# "auto" reuses saved weights if settings match, "saved" only loads them,
+# "retrain" always retrains. --weights on the command line overrides this.
 WEIGHTS_MODE = "auto"
 
-# Tuning choices (model settings and pooling picked on validation)
+# Options tried during tuning (picked on validation)
 POOLING_OPTIONS = ["mean", "p75", "max"]   # window scores -> clip score
 THRESHOLD_SCHEMES = ["shared", "per-instrument"]   # chosen by held-out F1
 
-# Thresholds are tuned on validation clips PLUS out-of-fold predictions for
-# the multi-label training clips (each scored by a model that never saw its
-# song). That gives several times more examples of rare instruments than
-# validation alone, so their thresholds stop landing at extremes.
+# Also tune thresholds on out-of-fold scores for the multi-label training
+# clips: many more rare-instrument examples than validation alone.
 OUT_OF_FOLD_THRESHOLDS = True
 THRESHOLD_FOLDS = 3
 
-# An instrument only gets its own threshold if it appears in at least this
-# many DIFFERENT recordings in the tuning clips (excerpts of one song are
-# near-duplicates, so they don't count separately). Otherwise it gets the
-# median of the other instruments' thresholds.
+# An instrument needs this many different songs to get its own threshold;
+# otherwise it uses the median of the others.
 MIN_THRESHOLD_RECORDINGS = 8
 
-# Thresholds considered. Finer steps at the low end: models trained with the
-# single-label clips (one instrument each) give secondary instruments in a
-# mixture fairly low scores, so useful thresholds can sit well below 0.1.
-# Low values are only risky when fitted to one or two songs, which
-# MIN_THRESHOLD_RECORDINGS now prevents.
+# Thresholds to try. Low values are included because models trained on
+# single-label clips give secondary instruments low scores.
 THRESHOLD_CANDIDATES = np.array([0.01, 0.02, 0.03, 0.05, 0.07, 0.10, 0.15, 0.20,
                                  0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55,
                                  0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90])
@@ -200,7 +127,7 @@ if round(WINDOW_SECONDS * SAMPLE_RATE) % round(HOP_SECONDS * SAMPLE_RATE):
 # ==========================================
 
 def load_multi_label_files():
-    """Each clip.wav has a clip.txt listing every instrument present."""
+    """Find the multi-label clips; each .wav has a .txt listing its instruments."""
 
     files, labels = [], []
     pattern = os.path.join(MULTI_LABEL_PATH, "**", "*.wav")
@@ -235,18 +162,15 @@ def load_multi_label_files():
 
 
 def instrument_from_filename(path):
-    """
-    Single-label files carry their label as the FIRST bracketed tag, e.g.
-    '[cla][jaz_blu]0123__2.wav' -> 'cla'. Later tags are drums/genre, and the
-    genre tag [cla] (classical) would otherwise be mistaken for clarinet.
-    """
+    """The label is the first bracketed tag: '[cla][jaz_blu]0123__2.wav' -> 'cla'.
+    Later tags are genre/drums ([cla] there means classical, not clarinet)."""
 
     match = re.search(r"\[([a-z]{3})\]", os.path.basename(path))
     return match.group(1) if match else None
 
 
 def load_single_label_files():
-    """IRMAS training set; label from the file name, folder layout ignored."""
+    """Find the single-label clips; the label comes from each file name."""
 
     files, labels = [], []
     pattern = os.path.join(SINGLE_LABEL_PATH, "**", "*.wav")
@@ -272,18 +196,15 @@ def load_single_label_files():
 
 
 def clip_part(path):
-    """'Part1' / 'Part2' / 'Part3' from the clip's folder names."""
+    """Which testing part (Part1/2/3) a clip is in, from its folder path."""
 
     match = re.search(r"part\s*(\d+)", os.path.dirname(path), flags=re.I)
     return f"Part{match.group(1)}" if match else "unknown"
 
 
 def recording_key(path, source):
-    """
-    Source recording of a clip, so all of its excerpts stay together.
-      multi-label : '(02) dont kill the whale-4.wav' -> '(02) dont kill the whale'
-      single-label: '[cel][cla]0001__2.wav'          -> '[cel][cla]0001'
-    """
+    """The song a clip was cut from, so all its excerpts stay in one split.
+    e.g. '(02) dont kill the whale-4' -> '(02) dont kill the whale'."""
 
     stem = os.path.splitext(os.path.basename(path))[0]
     if source == "multi":
@@ -299,7 +220,7 @@ _vggish_model = None
 
 
 def load_vggish_model():
-    """Pretrained VGGish (PyTorch port, weights identical to Google's)."""
+    """Load the pretrained VGGish model (PyTorch port)."""
 
     import torch
 
@@ -309,7 +230,7 @@ def load_vggish_model():
 
 
 def get_vggish():
-    """Load VGGish once, only when audio actually needs processing."""
+    """Load VGGish once, the first time it's needed."""
 
     global _vggish_model
     if _vggish_model is None:
@@ -318,13 +239,8 @@ def get_vggish():
 
 
 def embed_waveform(audio, model, hop_seconds=HOP_SECONDS):
-    """
-    VGGish natively gives back-to-back 0.96 s windows. For a smaller hop, run
-    it again on the audio shifted by hop, 2*hop, ... and interleave, which
-    gives 0.96 s windows starting every `hop_seconds`.
-
-    Returns (vectors of shape (n_windows, 128), start_times in seconds).
-    """
+    """Turn audio into VGGish vectors for 0.96 s windows, one every hop_seconds.
+    VGGish only makes back-to-back windows, so shifted copies fill the gaps."""
 
     import torch
 
@@ -340,7 +256,7 @@ def embed_waveform(audio, model, hop_seconds=HOP_SECONDS):
         with torch.no_grad():
             embedding = model.forward(segment, SAMPLE_RATE)
 
-        # torchvggish squeezes its output, so one window comes back as (128,)
+        # One window comes back as shape (128,), so make it 2-D
         embedding = np.atleast_2d(
             embedding.detach().cpu().numpy().astype(np.float32)
         )
@@ -358,7 +274,7 @@ def embed_waveform(audio, model, hop_seconds=HOP_SECONDS):
 
 
 def VGGish(audio_file, model):
-    """Audio file -> (vectors (n_windows, 128), window start times)."""
+    """Load an audio file at 16 kHz mono; return (vectors, window start times)."""
 
     import librosa
 
@@ -371,7 +287,8 @@ def VGGish(audio_file, model):
 # ==========================================
 
 def extract_features(files, labels, output_path, model):
-    """One row per clip per window. Never leaves an empty or partial CSV."""
+    """Run VGGish on every file and save one row per window to a CSV.
+    Failed files are logged; nothing is saved if every file fails."""
 
     rows = []
     failed = []
@@ -416,8 +333,7 @@ def extract_features(files, labels, output_path, model):
                  *FEATURE_COLUMNS]
     )
 
-    # Write to a temp file first so a crash mid-write can't leave a
-    # half-finished CSV that later runs would treat as valid.
+    # Write to a temp file first so a crash can't leave a half-written CSV
     temp_path = output_path + ".tmp"
     df.to_csv(temp_path, index=False, float_format="%.6g")
     os.replace(temp_path, output_path)
@@ -428,11 +344,8 @@ def extract_features(files, labels, output_path, model):
 
 
 def get_features(source):
-    """
-    Load cached window features for 'multi' or 'single' clips, or extract
-    them. The hop is part of the file name, so changing HOP_SECONDS never
-    reuses features made with a different hop.
-    """
+    """Load cached window features, or extract them if there's no cache yet.
+    The hop is in the file name, so changing it never reuses old features."""
 
     hop_ms = round(HOP_SECONDS * 1000)
     suffix = "_debug" if DEBUG_LIMIT else ""
@@ -483,14 +396,14 @@ def get_features(source):
 # ==========================================
 
 def label_matrix(label_strings):
-    """'pia;voi' strings -> 0/1 matrix with one column per instrument."""
+    """Turn 'pia;voi' strings into a 0/1 matrix, one column per instrument."""
 
     binarizer = MultiLabelBinarizer(classes=CLASSES)
     return binarizer.fit_transform(pd.Series(label_strings).str.split(";"))
 
 
 def grouped_split(index, groups, fraction):
-    """Split `index` so ~fraction of the recordings land in the first part."""
+    """Split clips so about `fraction` of the songs land in the first group."""
 
     splitter = GroupShuffleSplit(n_splits=1, test_size=fraction,
                                  random_state=RANDOM_STATE)
@@ -499,7 +412,7 @@ def grouped_split(index, groups, fraction):
 
 
 def assign_splits(frames, verbose=True):
-    """One row per clip with its 'split': train / val / test."""
+    """Put every clip in train, val or test, keeping each song in one split."""
 
     clips = frames.drop_duplicates("filename")[
         ["filename", "labels", "source"]
@@ -567,7 +480,7 @@ def assign_splits(frames, verbose=True):
 
 
 def describe_splits(clips, frames):
-    """Print clip / recording / window counts and instrument coverage."""
+    """Print split sizes and how many clips and songs each instrument has."""
 
     windows = frames.groupby("filename").size()
     order = ["train", "val", "test"]
@@ -585,8 +498,7 @@ def describe_splits(clips, frames):
     print("\n===== DATA SPLIT (each recording in one split only) =====")
     print(summary.to_string())
 
-    # Clips AND distinct recordings per instrument. Recordings matter more:
-    # 30 clarinet clips cut from 2 songs teach the model those 2 songs.
+    # Count songs, not just clips: 30 clips cut from 2 songs only teach 2 songs
     parts = {
         "train single": clips[(clips["split"] == "train")
                               & (clips["source"] == "single")],
@@ -625,7 +537,7 @@ def describe_splits(clips, frames):
 
 
 def split_arrays(frames, clips, split):
-    """(X, Y, meta) for one split; rows sorted by clip, then time."""
+    """Features (X), labels (Y) and info (meta) for one split, sorted by time."""
 
     names = clips.loc[clips["split"] == split, "filename"]
     part = (frames[frames["filename"].isin(names)]
@@ -646,16 +558,8 @@ def split_arrays(frames, clips, split):
 # ==========================================
 
 def build_models():
-    """
-    Each model is a Pipeline, so the scaler is fit on training data only and
-    gets saved together with the model. Both models get an 11-column 0/1
-    label matrix, so every instrument gets its own independent probability
-    (two instruments can both score high in the same window).
-
-    "balance" is not a model setting: it decides whether training windows
-    of rare instruments are repeated (see oversample_rare). It is tuned on
-    validation like the rest.
-    """
+    """The k-NN and MLP pipelines (scaler + model) and the settings to try.
+    'balance' means oversampling rare instruments; it's tuned like the rest."""
 
     knn = Pipeline([
         ("scale", StandardScaler()),
@@ -667,12 +571,8 @@ def build_models():
         "balance": [False, True],
     }
 
-    # Early stopping is tried both ways. For multi-label targets,
-    # MLPClassifier's early stopping judges progress by exact-match accuracy
-    # (all 11 labels right at once), a noisy signal that can stop training
-    # too early and leave the network under-confident (missed instruments).
-    # Without it, training runs max_iter epochs and alpha limits overfitting.
-    # Validation decides which works better on your data.
+    # Early stopping is tried both ways: on multi-label data it can stop
+    # training too early, so validation decides
     mlp = Pipeline([
         ("scale", StandardScaler()),
         ("model", MLPClassifier(
@@ -682,9 +582,7 @@ def build_models():
         )),
     ])
     mlp_grid = {
-        # One hidden-layer size keeps tuning time reasonable now that the
-        # single-label clips roughly double the training set; add (128,)
-        # back if you have time to spare.
+        # One layer size keeps tuning fast; add (128,) back if you have time
         "model__hidden_layer_sizes": [(256, 128)],
         "model__alpha": [1e-3, 1e-2],
         "model__early_stopping": [True, False],
@@ -698,12 +596,8 @@ def build_models():
 
 
 def oversample_rare(X, Y):
-    """
-    Repeat training windows that contain rare instruments, so common ones
-    (e.g. acoustic guitar, voice) don't drown them out. A window is repeated
-    sqrt(most common count / count of its rarest instrument) times, rounded.
-    The square root keeps the rarest classes from being copied too often.
-    """
+    """Repeat windows of rare instruments so common ones don't drown them out.
+    A square-root factor keeps the rarest from being copied too often."""
 
     counts = Y.sum(axis=0).astype(float)
     factor = np.sqrt(counts.max() / np.where(counts > 0, counts, np.inf))
@@ -714,11 +608,8 @@ def oversample_rare(X, Y):
 
 
 def positive_proba(model, X):
-    """
-    Probability that each instrument is present: shape (n_rows, 11).
-    MLPClassifier already returns this. k-NN returns one (n_rows, 2) array per
-    instrument, so take the 'present' column of each.
-    """
+    """Probability that each instrument is present, shape (rows, 11).
+    k-NN returns one array per instrument, so its 'present' columns are stacked."""
 
     probabilities = model.predict_proba(X)
 
@@ -738,11 +629,8 @@ def positive_proba(model, X):
 # ==========================================
 
 def middle_of_best(values):
-    """
-    Index of the middle of the best-scoring candidates. Ties are common (when
-    scores separate cleanly, many thresholds give the same F1); taking the
-    first would always pick the lowest, most trigger-happy threshold.
-    """
+    """Index of the middle of the tied best scores, so ties don't always
+    pick the lowest (most trigger-happy) threshold."""
 
     values = np.asarray(values, dtype=float)
     best = np.flatnonzero(values >= values.max() - 1e-9)
@@ -750,7 +638,7 @@ def middle_of_best(values):
 
 
 def recordings_per_instrument(truth, groups):
-    """How many different recordings contain each instrument."""
+    """How many different songs contain each instrument."""
 
     groups = np.asarray(groups)
     return np.array([len(set(groups[truth[:, j] == 1]))
@@ -758,12 +646,8 @@ def recordings_per_instrument(truth, groups):
 
 
 def pool_clips(window_scores, meta, how):
-    """
-    One score per instrument per clip from its window scores.
-    'mean' = average window, 'max' = best window, 'p75' = 75th percentile.
-    Mean dilutes an instrument that only plays part of the clip; max is
-    easily fooled by one bad window; percentiles sit in between.
-    """
+    """Combine window scores into one score per instrument per clip
+    ('mean', 'max' or a percentile like 'p75'), plus each clip's labels."""
 
     scores = pd.DataFrame(window_scores, columns=CLASSES)
     scores["filename"] = meta["filename"].to_numpy()
@@ -784,12 +668,8 @@ def pool_clips(window_scores, meta, how):
 
 
 def scores_to_labels(scores, thresholds, force_top):
-    """
-    'present' where score >= that instrument's threshold. With force_top,
-    the instrument furthest above (or least below) its own threshold is
-    always included, since every IRMAS clip has at least one. Not used for
-    single windows, which may genuinely contain none.
-    """
+    """Mark instruments whose score clears their threshold. With force_top,
+    the strongest is always included, since every clip has at least one."""
 
     thresholds = np.broadcast_to(np.asarray(thresholds, dtype=float),
                                  (scores.shape[1],))
@@ -801,7 +681,7 @@ def scores_to_labels(scores, thresholds, force_top):
 
 
 def f1_per_instrument(truth, predicted):
-    """F1 for each column of 0/1 matrices (fast, no sklearn overhead)."""
+    """F1 for each instrument column (a quick version without sklearn)."""
 
     truth, predicted = truth.astype(bool), predicted.astype(bool)
     tp = (truth & predicted).sum(axis=0)
@@ -812,19 +692,8 @@ def f1_per_instrument(truth, predicted):
 
 
 def fit_thresholds(scheme, scores, truth, groups, force_top):
-    """
-    'shared': one threshold for every instrument (best macro F1).
-
-    'per-instrument': each instrument gets the threshold that maximises its
-    own F1. A shared threshold can suit no one: frequent instruments
-    (acoustic guitar, voice, piano) score high almost everywhere and need a
-    high bar, while rare ones need a low bar or are never detected.
-
-    An instrument found in fewer than MIN_THRESHOLD_RECORDINGS different
-    recordings can't be tuned reliably (a threshold fitted to one or two
-    songs is what produced 0.05 for clarinet), so it gets the median of the
-    other instruments' thresholds instead.
-    """
+    """'shared' = one threshold for all instruments, 'per-instrument' = one each.
+    Instruments in too few songs fall back to the median of the others."""
 
     if scheme == "shared":
         f1s = [f1_score(truth, scores_to_labels(scores, t, force_top),
@@ -849,18 +718,8 @@ def fit_thresholds(scheme, scores, truth, groups, force_top):
 
 
 def pick_thresholds(scores, truth, groups, force_top):
-    """
-    Choose the threshold scheme honestly, then fit it on all tuning clips.
-
-    Per-instrument thresholds fit the tuning data better almost by
-    definition (11 knobs instead of 1), so comparing them on the same data
-    they were tuned on would always favour them. Instead, the clips are
-    split into two halves by recording: thresholds are tuned on one half and
-    scored on the other, then the other way round. The scheme with the
-    higher held-out macro F1 wins.
-
-    Returns (scheme, thresholds, held-out macro F1).
-    """
+    """Pick shared vs per-instrument thresholds on held-out halves (by song),
+    then fit the winner on everything. Returns (scheme, thresholds, F1)."""
 
     groups = np.asarray(groups)
     halves = list(GroupKFold(n_splits=2).split(scores, truth, groups))
@@ -882,10 +741,7 @@ def pick_thresholds(scores, truth, groups, force_top):
 
 
 def smooth(scores, size):
-    """
-    Median filter over time for each instrument. Removes detections (or
-    gaps) shorter than about half the filter length.
-    """
+    """Median filter over time, so one-window blips and gaps disappear."""
 
     if size <= 1 or len(scores) < 2:
         return scores
@@ -895,7 +751,7 @@ def smooth(scores, size):
 
 
 def smooth_by_clip(window_scores, meta, size):
-    """Smooth each clip separately (rows must be sorted by clip and time)."""
+    """Smooth each clip on its own (rows must be sorted by clip and time)."""
 
     smoothed = np.empty_like(window_scores)
     for _, idx in meta.groupby("filename", sort=False).indices.items():
@@ -913,12 +769,8 @@ def describe_params(params):
 
 
 def tune(name, pipeline, grid, train, val):
-    """
-    Fit every setting on train. For each, try every pooling option and
-    threshold scheme, scored by held-out macro F1 on validation clips (see
-    pick_thresholds). Keep the best combination, then pick the window
-    thresholds for timelines the same way on smoothed validation windows.
-    """
+    """Try every setting and pooling; keep the best by held-out validation F1.
+    Then set the final clip and timeline thresholds."""
 
     X_train, Y_train, meta_train = train
     X_val, Y_val, meta_val = val
@@ -973,7 +825,7 @@ def tune(name, pipeline, grid, train, val):
     print(f"Best: {describe_params(best['params'])}, {best['pooling']} "
           f"pooling")
 
-    # ---- Final thresholds, on as many multi-label clips as possible ----
+    # Final thresholds: validation clips plus out-of-fold training clips
     pool_scores, pool_Y, pool_meta = [best["val_window_scores"]], [Y_val], \
         [meta_val]
 
@@ -1028,10 +880,7 @@ def tune(name, pipeline, grid, train, val):
 
 
 def out_of_fold_scores(pipeline, setting, balance, X, Y, groups, needed):
-    """
-    Scores for the rows marked `needed`, each from a model trained without
-    that row's recording (GroupKFold by recording).
-    """
+    """Score the `needed` rows with models that never saw their song."""
 
     oof = np.zeros(Y.shape, dtype=float)
     folds = GroupKFold(n_splits=THRESHOLD_FOLDS).split(X, Y, groups)
@@ -1052,7 +901,7 @@ def out_of_fold_scores(pipeline, setting, balance, X, Y, groups, needed):
 
 
 def evaluate(bundle, test):
-    """Final scores on the held-out test clips."""
+    """Score a model on the test clips and save its per-window probabilities."""
 
     X_test, Y_test, meta_test = test
     name = bundle["name"]
@@ -1076,8 +925,7 @@ def evaluate(bundle, test):
         "avg_predicted": predicted.sum(axis=1).mean(),
     }
 
-    # Window level, after smoothing (approximate: windows are scored against
-    # their parent clip's labels)
+    # Window-level F1 (approximate: each window uses its clip's labels)
     smoothed = smooth_by_clip(window_scores, meta_test,
                               bundle["smooth_windows"])
     window_predicted = (smoothed >= bundle["window_thresholds"]).astype(int)
@@ -1138,12 +986,8 @@ def bundle_path(name_or_tag):
 
 
 def config_fingerprint():
-    """
-    Every setting that changes what a model learns or how it is tuned.
-    Saved weights are only reused when this matches exactly.
-    MAX_GAP_SECONDS and MIN_DURATION_SECONDS are left out on purpose: they
-    only post-process timelines, so you can change them without retraining.
-    """
+    """Settings that affect training; saved weights are reused only if they match.
+    Timeline gap/length settings are left out so you can change them freely."""
 
     models = {name: (repr(sorted(grid.items())), repr(pipeline))
               for name, (pipeline, grid) in build_models().items()}
@@ -1161,14 +1005,13 @@ def config_fingerprint():
 
 
 def split_signature(clips):
-    """clip file name -> split, compared by file name so moving the IRMAS
-    folder doesn't count as a different split."""
+    """Clip name -> split, used to check saved weights match the current split."""
 
     return dict(zip(clips["filename"].map(os.path.basename), clips["split"]))
 
 
 def make_bundle(best, clips):
-    """Everything needed to evaluate or make timelines later, in one file."""
+    """Pack the model, thresholds and settings into one object to save."""
 
     return {
         "version": BUNDLE_VERSION,
@@ -1192,7 +1035,7 @@ def make_bundle(best, clips):
 
 
 def load_bundle(path):
-    """Load a saved instrumentGuesser, or explain why it can't be used."""
+    """Load saved weights, or return None and the reason they can't be used."""
 
     if not os.path.exists(path):
         return None, "no saved weights found"
@@ -1206,7 +1049,7 @@ def load_bundle(path):
 
 
 def load_matching_bundle(name, clips):
-    """Saved weights for `name`, only if made with these settings/splits."""
+    """Saved weights for a model, only if they match the current settings and split."""
 
     bundle, reason = load_bundle(bundle_path(name))
     if bundle is None:
@@ -1223,11 +1066,8 @@ def load_matching_bundle(name, clips):
 # ==========================================
 
 def window_spans(starts, bundle):
-    """
-    The stretch of time each window stands for: centre +/- hop/2, so
-    neighbouring windows tile the timeline without overlapping. The first
-    window starts at its own start and the last ends at its own end.
-    """
+    """The time each window stands for (its center +/- half a hop), so
+    neighboring windows tile the timeline without overlapping."""
 
     centers = starts + bundle["window_seconds"] / 2
     lo = centers - bundle["hop_seconds"] / 2
@@ -1238,7 +1078,7 @@ def window_spans(starts, bundle):
 
 
 def merge_detections(lo, hi, active, max_gap, min_duration):
-    """Merge consecutive active windows, bridge short gaps, drop blips."""
+    """Join active windows into intervals, bridge short gaps, drop short blips."""
 
     intervals = []
     for i in np.flatnonzero(active):
@@ -1250,7 +1090,7 @@ def merge_detections(lo, hi, active, max_gap, min_duration):
 
 
 def timeline_from_scores(bundle, window_scores, starts):
-    """Per-window probabilities -> smoothed scores + instrument intervals."""
+    """Window probabilities -> smoothed scores and instrument intervals."""
 
     smoothed = smooth(window_scores, bundle["smooth_windows"])
     active = smoothed >= bundle["window_thresholds"]
@@ -1280,11 +1120,8 @@ def print_intervals(intervals):
 
 def plot_timeline(title, starts, smoothed, intervals, bundle, out_path,
                   annotated=None):
-    """
-    Two panels on one time axis: smoothed probability per instrument
-    (one-hue sequential scale) and the detected intervals, with each
-    instrument's threshold printed at the right.
-    """
+    """Plot smoothed probabilities (top) and detected intervals (bottom),
+    with each instrument's threshold on the right."""
 
     try:
         import matplotlib
@@ -1375,7 +1212,7 @@ def plot_timeline(title, starts, smoothed, intervals, bundle, out_path,
 
 
 def safe_name(text):
-    """File-name-safe version of a clip or model name."""
+    """Make a string safe to use in a file name."""
 
     return re.sub(r"[^A-Za-z0-9 ._-]+", "", text).strip() or "audio"
 
@@ -1389,11 +1226,8 @@ def save_window_scores(starts, smoothed, bundle, path):
 
 
 def instrumentGuesser(audio_file, bundle=None, plot=True):
-    """
-    Estimate when each instrument is active in any audio file.
-    Returns a DataFrame of intervals (instrument, start, end in seconds) and
-    saves it, the smoothed window scores and a plot to results/timelines/.
-    """
+    """Make an instrument timeline for any audio file using saved weights.
+    Prints the intervals and saves a CSV and plot to results/timelines/."""
 
     if bundle is None or isinstance(bundle, str):
         bundle, reason = load_bundle(bundle or bundle_path("best"))
@@ -1429,7 +1263,7 @@ def instrumentGuesser(audio_file, bundle=None, plot=True):
 
 
 def clip_timeline(bundle, frames, filename, annotated, out_dir):
-    """Timeline for one cached clip (no VGGish needed)."""
+    """Timeline for one clip from cached features (no VGGish needed)."""
 
     rows = frames[frames["filename"] == filename].sort_values("window")
     starts = rows["start_time"].to_numpy(dtype=float)
@@ -1449,11 +1283,8 @@ def clip_timeline(bundle, frames, filename, annotated, out_dir):
 
 
 def demo_timelines(bundle, frames, clips):
-    """
-    Timelines for a few test clips. Picks clips with the most annotated
-    instruments, then the longest. These clips have no timestamps, so this
-    is a demonstration, not a timing evaluation.
-    """
+    """Draw timelines for a few test clips with the most instruments.
+    These clips have no timestamps, so it's a demo, not an evaluation."""
 
     test = clips[clips["split"] == "test"].copy()
     test["n_labels"] = test["labels"].str.count(";") + 1
@@ -1476,11 +1307,8 @@ def demo_timelines(bundle, frames, clips):
 # ==========================================
 
 def explain(query):
-    """
-    Show why each saved model predicted what it did for one IRMAS clip:
-    its annotation, every instrument's clip score next to that model's
-    threshold, and which split the clip was in. Also draws both timelines.
-    """
+    """Show why each model predicted what it did for one clip: its scores
+    vs thresholds, which split it was in, and timeline plots."""
 
     frames, clips = load_data(verbose=False)
     if frames is None:
@@ -1559,7 +1387,7 @@ def explain(query):
 # ==========================================
 
 def load_data(verbose=True):
-    """Cached features (extracted if needed) + clip splits."""
+    """Load (or extract) the features and assign the splits."""
 
     tables = [get_features("multi")]
     if USE_SINGLE_LABEL_DATA:
@@ -1657,7 +1485,7 @@ def main(weights_mode=None):
     thresholds.to_csv(os.path.join(RESULTS_DIR, "thresholds.csv"),
                       index_label="instrument")
 
-    # The default instrumentGuesser is chosen on VALIDATION, not test
+    # The default model is picked by validation score, not test
     best_name = max(bundles, key=lambda n: bundles[n]["val_macro_f1"])
     joblib.dump(bundles[best_name], bundle_path("best"))
     print(f"\nDefault instrumentGuesser: {best_name} "
@@ -1710,7 +1538,6 @@ def cli():
         explain(args.clip)
     else:
         main(getattr(args, "weights", None))
-
 
 if __name__ == "__main__":
     cli()
