@@ -10,7 +10,6 @@ Usage:
     python neural_notes.py explain "poses-14"  # why a clip got its prediction
 
 Setup: pip install torch librosa soundfile resampy scikit-learn pandas joblib matplotlib
-Tip: set DEBUG_LIMIT = 50 to test feature extraction on a few files first.
 """
 
 import os
