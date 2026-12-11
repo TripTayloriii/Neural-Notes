@@ -19,6 +19,18 @@ project/
 └── IRMAS-TrainingData/
 ```
 
+Additionally, all models should be under a file called models
+```text
+project/
+│
+├── neural_notes.py
+│
+├── models/
+    ├── knn.pkl/
+    ├── neural_network.pkl/
+    └── ... (other pkl's)
+```
+
 ## Usage
 
 Run the full training and testing pipeline.
